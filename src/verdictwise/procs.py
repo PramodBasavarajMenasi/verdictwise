@@ -31,6 +31,16 @@ class ProcResult:
     stderr_truncated: bool
 
 
+@dataclass(frozen=True)
+class ProcBytesResult:
+    exit_code: int | None  # None when it was killed after the time limit
+    timed_out: bool
+    stdout: bytes  # last ``output_cap`` bytes, raw
+    stderr: bytes
+    stdout_truncated: bool
+    stderr_truncated: bool
+
+
 class _TailReader(threading.Thread):
     """Drain a pipe, keeping only the last ``cap`` bytes in memory."""
 
@@ -176,17 +186,22 @@ else:
         return {"start_new_session": True}
 
 
-def run_bounded(
+def run_bounded_bytes(
     argv: Sequence[str],
     *,
     cwd: Path,
     timeout_s: float,
     output_cap: int,
     env: Mapping[str, str] | None = None,
-) -> ProcResult:
-    """Run ``argv`` (never through a shell); kill the whole tree on timeout and at the end."""
+) -> ProcBytesResult:
+    """Run ``argv`` (never through a shell); kill the whole tree on timeout and at the end.
+
+    Output is returned as raw bytes (last ``output_cap`` bytes of each stream).
+    """
     if not argv or not all(isinstance(a, str) for a in argv):
         raise TypeError("argv must be a non-empty list of strings")
+    if timeout_s <= 0:
+        raise ValueError("timeout_s must be positive")
     proc = subprocess.Popen(
         list(argv),
         cwd=cwd,
@@ -219,11 +234,31 @@ def run_bounded(
         proc.wait()
         out.join(timeout=10)
         err.join(timeout=10)
-    return ProcResult(
+    return ProcBytesResult(
         exit_code=None if timed_out else proc.returncode,
         timed_out=timed_out,
-        stdout=bytes(out.buf).decode("utf-8", errors="replace"),
-        stderr=bytes(err.buf).decode("utf-8", errors="replace"),
+        stdout=bytes(out.buf),
+        stderr=bytes(err.buf),
         stdout_truncated=out.truncated,
         stderr_truncated=err.truncated,
+    )
+
+
+def run_bounded(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    timeout_s: float,
+    output_cap: int,
+    env: Mapping[str, str] | None = None,
+) -> ProcResult:
+    """Like :func:`run_bounded_bytes`, with output decoded as UTF-8 (errors replaced)."""
+    r = run_bounded_bytes(argv, cwd=cwd, timeout_s=timeout_s, output_cap=output_cap, env=env)
+    return ProcResult(
+        exit_code=r.exit_code,
+        timed_out=r.timed_out,
+        stdout=r.stdout.decode("utf-8", errors="replace"),
+        stderr=r.stderr.decode("utf-8", errors="replace"),
+        stdout_truncated=r.stdout_truncated,
+        stderr_truncated=r.stderr_truncated,
     )

@@ -64,3 +64,34 @@ def validate_node_id(repo: Path, node_id: str) -> str:
 def validate_node_ids(repo: Path, node_ids: Iterable[str]) -> list[str]:
     """Validate every node ID; raise on the first bad one."""
     return [validate_node_id(repo, n) for n in node_ids]
+
+
+def find_executable(name: str, repo: Path, path_env: str | None = None) -> Path | None:
+    """Find ``name`` on PATH, like ``shutil.which``, but safer.
+
+    Never looks in the current directory or in relative PATH entries (Windows' ``which``
+    and ``CreateProcess`` do), and refuses a match inside ``repo`` (a planted ``git.exe`` or
+    ``python.exe``). ``repo`` must already be resolved. Returns None when not found.
+    """
+    if not name or os.sep in name or (os.altsep and os.altsep in name):
+        raise UnsafeInputError(f"executable name must be a bare name: {name!r}")
+    search = os.environ.get("PATH", "") if path_env is None else path_env
+    if os.name == "nt":
+        exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+        names = [name] if any(name.lower().endswith(e.lower()) for e in exts) else []
+        names += [name + e for e in exts]
+    else:
+        names = [name]
+    for entry in search.split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry or not Path(entry).is_absolute():
+            continue
+        for candidate_name in names:
+            candidate = Path(entry) / candidate_name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                if is_inside(candidate, repo):
+                    raise UnsafeInputError(
+                        f"{name!r} on PATH resolves inside the repo ({str(candidate)!r}); refused"
+                    )
+                return candidate
+    return None

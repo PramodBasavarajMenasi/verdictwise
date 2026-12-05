@@ -28,3 +28,25 @@ verdictwise is pre-release (0.0.x). Only the latest commit on `main` gets securi
 
 Known limit: on Linux and macOS, a test process that starts its own session (`setsid`) leaves the
 process group and is not killed on timeout. A no-network sandbox is planned for v0.2.
+
+## Git hardening
+
+verdictwise reads the change with git. Reading a repo must not run that repo's commands, so:
+
+- git and `--python` given as a bare name are looked up on `PATH` only: never in the current
+  directory or a relative `PATH` entry, and never inside the repo (a planted `git.exe` is refused).
+- Every call passes `--no-pager --no-optional-locks -c core.fsmonitor=false -c core.quotepath=off
+  -c diff.external= -c diff.submodule=short`; diffs add `--no-ext-diff --no-textconv --no-color
+  --ignore-submodules=dirty`.
+- Clean/smudge/process filters defined in the repo's own config (`.git/config`, worktree config,
+  and files they include) are switched off. Filters from your global or system config (such as
+  git-lfs) are your own setup and keep working.
+- `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_EXTERNAL_DIFF` and similar variables are
+  removed from git's environment. `GIT_OPTIONAL_LOCKS=0`, so git never writes the index.
+- Refs are validated (no leading `-`, NUL or newline) and resolved with `--end-of-options`.
+- Every git call has a timeout and the whole read has a time budget. Output is capped, and every
+  path is checked to be inside the repo. Too much of anything gives `unknown`, never a partial
+  answer.
+
+Tests set `diff.external`, `core.fsmonitor`, a clean filter and a textconv driver to commands in
+`.git/config`, check that plain git runs them, and check that verdictwise does not.

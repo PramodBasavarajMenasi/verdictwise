@@ -12,14 +12,13 @@ project's dependencies. Order:
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from verdictwise.safety import is_inside
+from verdictwise.safety import UnsafeInputError, find_executable, is_inside
 
 PythonSource = Literal["option", "VIRTUAL_ENV", ".venv", "venv"]
 
@@ -48,13 +47,17 @@ def venv_interpreter(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def _explicit(python: str) -> PythonChoice:
+def _explicit(python: str, repo: Path) -> PythonChoice:
     candidate = Path(python)
-    if candidate.parent == Path() and not candidate.exists():
-        found = shutil.which(python)
+    if candidate.parent == Path():
+        # A bare name: search PATH only (never the current directory), refuse the repo.
+        try:
+            found = find_executable(python, repo)
+        except UnsafeInputError as exc:
+            raise PythonUnavailable(f"--python {python!r}: {exc}; {HOW_TO_FIX}") from exc
         if found is None:
             raise PythonUnavailable(f"--python {python!r} was not found on PATH; {HOW_TO_FIX}")
-        candidate = Path(found)
+        candidate = found
     candidate = candidate.absolute()
     if not candidate.is_file():
         raise PythonUnavailable(f"--python {str(candidate)!r} is not a file; {HOW_TO_FIX}")
@@ -68,7 +71,7 @@ def resolve_python(
 ) -> PythonChoice:
     """Pick the interpreter; ``repo`` must already be resolved. Raises PythonUnavailable."""
     if python:
-        return _explicit(python)
+        return _explicit(python, repo)
 
     environ = os.environ if env is None else env
     notes: list[str] = []
