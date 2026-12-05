@@ -10,7 +10,9 @@ Every string goes through the same steps, in this order:
    KEY, SECRET, PASSWORD or CREDENTIAL (8+ characters), plus key-like strings (leakcheck).
 4. Paths from the user's machine are removed: inside the repo they become repo-relative
    (forward slashes); any other path (absolute, or relative with ``..`` leading out of the repo)
-   becomes ``<abs>/<file name>``, so no folder name from the machine is shown.
+   becomes ``<abs>/<file name>``, so no folder name from the machine is shown. Under
+   ``site-packages`` (or ``dist-packages``) the part from there on is kept, e.g.
+   ``<abs>/site-packages/requests/api.py``, so the agent sees which library failed.
 5. The length is capped.
 
 Redaction comes before capping, so a cap can never cut a secret into a fragment that escapes it.
@@ -69,8 +71,15 @@ def _prefix_pattern(path: str) -> re.Pattern[str] | None:
     )
 
 
+_PACKAGE_DIRS = frozenset({"site-packages", "dist-packages"})
+
+
 def _outside(path: str) -> str:
     parts = [p for p in re.split(r"[\\/]+", path) if p and p != ".."]
+    # Under site-packages, keep the part from there on: it names the library, not the machine.
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i].lower() in _PACKAGE_DIRS:
+            return "<abs>/" + "/".join(parts[i:])
     return f"<abs>/{parts[-1]}" if parts else "<abs>"
 
 

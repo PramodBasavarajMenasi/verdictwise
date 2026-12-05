@@ -94,16 +94,39 @@ def test_sibling_with_the_same_prefix_is_not_the_repo(tmp_path: Path) -> None:
     [
         (str(Path(tempfile.gettempdir()) / "verdictwise-x" / "junit.xml"), "<abs>/junit.xml"),
         (str(Path(HOME) / "Documents" / "proj" / "a.py"), "<abs>/a.py"),
-        ("C:\\Python312\\Lib\\site-packages\\requests\\api.py:59", "<abs>/api.py:59"),
         ("/usr/lib/python3.12/json/decoder.py:337", "<abs>/decoder.py:337"),
         ("/home/alice/.venv/bin/python", "<abs>/python"),
         ("D:\\secret-project\\build\\out.log", "<abs>/out.log"),
         # pytest prints frames outside the rootdir as relative paths that climb out of it.
         ("..\\..\\..\\Roaming\\uv\\python\\Lib\\importlib\\__init__.py:90", "<abs>/__init__.py:90"),
-        ("../../lib/python3.12/site-packages/x.py", "<abs>/x.py"),
+        # Short POSIX paths (on Linux the temp dir is just "/tmp").
+        ("/tmp", "<abs>/tmp"),
+        ("/tmp/x.py", "<abs>/x.py"),
+        ("/usr/lib/python3.12/os.py", "<abs>/os.py"),
     ],
 )
 def test_every_path_outside_the_repo_is_a_file_name_only(path: str, shown: str) -> None:
+    assert scrubber().line(f"at {path} in f") == f"at {shown} in f"
+
+
+@pytest.mark.parametrize(
+    ("path", "shown"),
+    [
+        (
+            "C:\\Python312\\Lib\\site-packages\\requests\\api.py:59",
+            "<abs>/site-packages/requests/api.py:59",
+        ),
+        (
+            "/home/alice/.venv/lib/python3.12/site-packages/requests/adapters.py:12",
+            "<abs>/site-packages/requests/adapters.py:12",
+        ),
+        ("/usr/lib/python3/dist-packages/yaml/scanner.py", "<abs>/dist-packages/yaml/scanner.py"),
+        ("../../lib/python3.12/site-packages/x.py", "<abs>/site-packages/x.py"),
+        # A site-packages folder inside another one: the innermost names the library.
+        ("/opt/site-packages/env/Lib/site-packages/pkg/m.py", "<abs>/site-packages/pkg/m.py"),
+    ],
+)
+def test_site_packages_frames_keep_the_library_part(path: str, shown: str) -> None:
     assert scrubber().line(f"at {path} in f") == f"at {shown} in f"
 
 

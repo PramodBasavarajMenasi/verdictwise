@@ -76,6 +76,8 @@ untrusted text: ANSI escape codes, control characters and Unicode bidi overrides
 the value of every environment variable whose name contains TOKEN, KEY, SECRET, PASSWORD or
 CREDENTIAL (8+ characters), and key-like strings, become `[redacted]`; paths inside the repo
 become repo-relative, and every other path (absolute, or climbing out of the repo with `..`)
-becomes `<abs>/<file name>`, so no folder name from your machine is shown; each string is
-capped, and the whole JSON is capped (8 KB by default). A secret printed only in part is not
+becomes `<abs>/<file name>`, so no folder name from your machine is shown (under
+`site-packages` or `dist-packages`, the part from there on is kept, e.g.
+`<abs>/site-packages/requests/api.py`, which names the library but no folder of yours); each
+string is capped, and the whole JSON is capped (8 KB by default). A secret printed only in part is not
 recognised.

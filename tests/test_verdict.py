@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -544,6 +545,18 @@ def test_secret_in_traceback_and_notes_is_redacted(repo: Path) -> None:
     assert_no_secrets(out, known_values=[secret])
 
 
+# "<abs>/<name>" is what the scrubber leaves; on Linux "/tmp" becomes "<abs>/tmp", which still
+# contains "/tmp" as text. Drop those tokens first, then look for the real path.
+_ABS_TOKEN = re.compile(r"<abs>/[^\s\"\\:]+")
+
+
+def assert_paths_absent(out: str, *paths: str | Path) -> None:
+    rest = _ABS_TOKEN.sub("<abs>", out).lower()
+    for path in map(str, paths):
+        for form in (path, path.replace("\\", "/"), json.dumps(path)[1:-1]):
+            assert form.lower() not in rest, form
+
+
 def test_real_run_secret_and_paths_never_reach_the_verdict(
     make_repo: MakeRepo, tmp_path: Path
 ) -> None:
@@ -567,9 +580,7 @@ def test_real_run_secret_and_paths_never_reach_the_verdict(
     out = v.to_json()
     assert v.verdict is VerdictKind.REGRESSION
     assert_no_secrets(out, known_values=[secret])
-    for path in (str(tmp_path), tempfile.gettempdir(), PY, str(Path(PY).parent)):
-        for form in (path, path.replace("\\", "/"), json.dumps(path)[1:-1]):
-            assert form.lower() not in out.lower(), form
+    assert_paths_absent(out, tmp_path, tempfile.gettempdir(), PY, Path(PY).parent)
     data = json.loads(out)
     assert data["failures"][0]["node_id"] == "tests/test_leak.py::test_leak"
     assert "tests/test_leak.py" in data["failures"][0]["message"]
