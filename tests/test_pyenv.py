@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from conftest import MakeRepo, try_symlink, write_repo
+
+from verdictwise import Outcome, RunStatus, run_tests
+from verdictwise.pyenv import PythonUnavailable, resolve_python, venv_interpreter
+from verdictwise.safety import resolve_repo
+
+NO_ENV: dict[str, str] = {}
+
+
+def test_explicit_python_wins_over_everything(repo_with_dotvenv: Path) -> None:
+    env = {"VIRTUAL_ENV": str(repo_with_dotvenv / ".venv")}
+    choice = resolve_python(resolve_repo(repo_with_dotvenv), sys.executable, env)
+    assert choice.source == "option"
+    assert choice.path == Path(sys.executable).absolute()
+
+
+def test_explicit_python_missing_is_unavailable(tmp_path: Path) -> None:
+    with pytest.raises(PythonUnavailable, match="--python"):
+        resolve_python(tmp_path, str(tmp_path / "no-python"), NO_ENV)
+    with pytest.raises(PythonUnavailable, match="not found on PATH"):
+        resolve_python(tmp_path, "no-such-python-xyz", NO_ENV)
+
+
+def test_virtual_env_wins_over_dotvenv(repo_with_dotvenv: Path, repo_with_bare_venv: Path) -> None:
+    env = {"VIRTUAL_ENV": str(repo_with_bare_venv / "venv")}
+    choice = resolve_python(resolve_repo(repo_with_dotvenv), None, env)
+    assert choice.source == "VIRTUAL_ENV"
+    assert choice.path == venv_interpreter(repo_with_bare_venv / "venv").absolute()
+
+
+def test_virtual_env_without_interpreter_is_unavailable(tmp_path: Path) -> None:
+    with pytest.raises(PythonUnavailable, match="VIRTUAL_ENV"):
+        resolve_python(tmp_path, None, {"VIRTUAL_ENV": str(tmp_path / "gone")})
+
+
+def test_dotvenv_in_repo(repo_with_dotvenv: Path) -> None:
+    choice = resolve_python(resolve_repo(repo_with_dotvenv), None, NO_ENV)
+    assert choice.source == ".venv"
+    assert "found .venv/" in choice.why
+
+
+def test_venv_in_repo(repo_with_bare_venv: Path) -> None:
+    choice = resolve_python(resolve_repo(repo_with_bare_venv), None, NO_ENV)
+    assert choice.source == "venv"
+
+
+def test_nothing_found_is_unavailable_with_how_to_fix(make_repo: MakeRepo) -> None:
+    repo = make_repo({"tests/test_a.py": ""})
+    with pytest.raises(PythonUnavailable, match="pass --python"):
+        resolve_python(resolve_repo(repo), None, NO_ENV)
+
+
+def test_venv_symlink_escaping_repo_is_ignored(
+    make_repo: MakeRepo, repo_with_dotvenv: Path
+) -> None:
+    repo = make_repo({"tests/test_a.py": ""})
+    try_symlink(repo / ".venv", repo_with_dotvenv / ".venv", is_dir=True)
+    with pytest.raises(PythonUnavailable, match="outside the repo"):
+        resolve_python(resolve_repo(repo), None, NO_ENV)
+
+
+def test_run_with_dotvenv_reports_which_python(repo_with_dotvenv: Path) -> None:
+    result = run_tests(repo_with_dotvenv, [], env=_base_env(), timeout_s=120)
+    assert result.status is RunStatus.COMPLETED, result.reason
+    assert result.python is not None and result.python.source == ".venv"
+    assert [t.outcome for t in result.tests] == [Outcome.PASSED]
+
+
+def test_run_without_pytest_is_unknown_not_regression(repo_with_bare_venv: Path) -> None:
+    result = run_tests(repo_with_bare_venv, [], env=_base_env(), timeout_s=120)
+    assert result.status is RunStatus.UNKNOWN
+    assert "pytest cannot be imported" in result.reason
+    assert "found venv/" in result.reason
+    assert result.tests == ()
+
+
+def test_run_with_no_python_is_unknown(tmp_path: Path) -> None:
+    repo = write_repo(tmp_path / "r", {"tests/test_a.py": "def test_a():\n    pass\n"})
+    result = run_tests(repo, [], env=_base_env(), timeout_s=60)
+    assert result.status is RunStatus.UNKNOWN
+    assert "pass --python" in result.reason
+    assert result.python is None
+
+
+def _base_env() -> dict[str, str]:
+    """A minimal environment without VIRTUAL_ENV (Windows needs SYSTEMROOT to start Python)."""
+    import os
+
+    keep = ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "PATH")
+    return {k: v for k, v in os.environ.items() if k in keep}
