@@ -301,3 +301,68 @@ def test_selected_run_is_not_full_suite(make_repo: MakeRepo) -> None:
     result = run_tests(repo, ["tests/test_sample.py::test_pass"], python=PY, timeout_s=120)
     assert not result.full_suite
     assert result.selected == ("tests/test_sample.py::test_pass",)
+
+
+def test_collection_error_does_not_hide_other_files(make_repo: MakeRepo) -> None:
+    repo = make_repo(
+        {
+            "tests/test_broken.py": "import module_that_does_not_exist\n\ndef test_a(): pass\n",
+            "tests/test_ok.py": "def test_ok():\n    pass\n\ndef test_bad():\n    assert 0\n",
+        }
+    )
+    result = run_tests(repo, None, python=PY, timeout_s=120)
+    assert result.status is RunStatus.COMPLETED, result.reason
+    # --continue-on-collection-errors: exit 1 (not 2), and the healthy file still ran.
+    assert result.exit_code == 1
+    outcomes = {t.node_id: t.outcome for t in result.tests}
+    assert outcomes == {
+        "tests/test_broken.py": Outcome.ERROR,
+        "tests/test_ok.py::test_ok": Outcome.PASSED,
+        "tests/test_ok.py::test_bad": Outcome.FAILED,
+    }
+    assert result.collection_errors == ("tests/test_broken.py",)
+    (broken,) = [t for t in result.tests if t.collection_error]
+    assert "module_that_does_not_exist" in broken.traceback
+
+
+def test_collection_error_alone_is_never_a_clean_run(make_repo: MakeRepo) -> None:
+    repo = make_repo({"tests/test_broken.py": "raise RuntimeError('import time')\n"})
+    result = run_tests(repo, ["tests/test_broken.py"], python=PY, timeout_s=120)
+    assert result.status is RunStatus.COMPLETED, result.reason
+    assert result.exit_code == 1
+    assert result.collection_errors == ("tests/test_broken.py",)
+
+
+def test_interrupted_run_is_unknown(make_repo: MakeRepo) -> None:
+    repo = make_repo(
+        {
+            "tests/test_x.py": """
+                import pytest
+
+                def test_a():
+                    pass
+
+                def test_b():
+                    pytest.exit("stopping early")
+
+                def test_c():
+                    pass
+            """,
+        }
+    )
+    result = run_tests(repo, None, python=PY, timeout_s=120)
+    assert result.exit_code == 2
+    assert result.status is RunStatus.UNKNOWN
+    assert "interrupted" in result.reason and "partial" in result.reason
+    assert result.tests == ()
+
+
+def test_duration_and_skipping_the_pytest_check(make_repo: MakeRepo) -> None:
+    repo = make_repo(SAMPLE)
+    ids = ["tests/test_sample.py::test_pass"]
+    checked = run_tests(repo, ids, python=PY, timeout_s=120)
+    unchecked = run_tests(repo, ids, python=PY, timeout_s=120, check_pytest=False)
+    assert checked.pytest_version and unchecked.pytest_version == ""
+    assert unchecked.status is RunStatus.COMPLETED
+    assert [t.outcome for t in unchecked.tests] == [Outcome.PASSED]
+    assert 0 < checked.duration_s < 120

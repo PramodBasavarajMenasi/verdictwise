@@ -88,3 +88,37 @@ def test_fallback_node_ids_and_merge() -> None:
     assert "boom" in merged.message and "teardown" in merged.message
     assert "trace one" in merged.traceback and "trace two" in merged.traceback
     assert results["tests/test_a.py::test_x"].duration_s == 0.5
+
+
+def test_collection_error_is_recorded_as_its_file() -> None:
+    # What pytest writes for a file that fails to import (copied from a real run on Windows).
+    xml = b"""<testsuites><testsuite>
+      <testcase classname="" name="tests.test_broken" file="tests/test_broken.py" time="0.000">
+        <error message="collection failure">E   ModuleNotFoundError: No module named 'nope'</error>
+      </testcase>
+      <testcase classname="tests.sub.test_b" name="test_ok" file="tests/sub/test_b.py"/>
+    </testsuite></testsuites>"""
+    broken, ok = parse_junit_bytes(xml)
+    assert broken.node_id == "tests/test_broken.py"
+    assert broken.collection_error
+    assert broken.outcome is Outcome.ERROR
+    assert ok.node_id == "tests/sub/test_b.py::test_ok"
+    assert not ok.collection_error
+
+
+def test_error_with_empty_classname_but_other_name_is_not_a_collection_error() -> None:
+    xml = b"""<testsuites><testsuite>
+      <testcase classname="" name="something_else" file="tests/test_a.py">
+        <error message="x">y</error>
+      </testcase>
+    </testsuite></testsuites>"""
+    (result,) = parse_junit_bytes(xml)
+    assert not result.collection_error
+
+
+def test_nameless_testcase_from_an_interrupted_run_is_ignored() -> None:
+    xml = b"""<testsuites><testsuite>
+      <testcase classname="tests.test_x" name="test_a" file="tests/test_x.py"/>
+      <testcase time="0.000" />
+    </testsuite></testsuites>"""
+    assert [r.node_id for r in parse_junit_bytes(xml)] == ["tests/test_x.py::test_a"]
