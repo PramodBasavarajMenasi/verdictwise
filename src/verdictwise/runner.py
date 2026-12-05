@@ -60,7 +60,8 @@ class RunResult:
     stdout: str = ""
     stderr: str = ""
     output_truncated: bool = False
-    selected: tuple[str, ...] = field(default=())  # empty = full suite
+    selected: tuple[str, ...] = field(default=())  # the node IDs run; () for the full suite
+    full_suite: bool = False  # pytest ran with no node IDs (its own config decides)
 
     def count(self, outcome: Outcome) -> int:
         return sum(1 for t in self.tests if t.outcome is outcome)
@@ -81,14 +82,16 @@ def _last_line(text: str) -> str:
 
 def run_tests(
     repo_path: str | os.PathLike[str],
-    node_ids: Sequence[str] = (),
+    node_ids: Sequence[str] | None = None,
     *,
     timeout_s: float = 600.0,
     python: str | None = None,
     env: Mapping[str, str] | None = None,
     limits: Limits = Limits(),
 ) -> RunResult:
-    """Run ``node_ids`` (or the full suite when empty) with pytest in the repo's environment.
+    """Run ``node_ids`` with pytest in the repo's environment; ``None`` runs the full suite
+    (pytest with no node IDs: its own testpaths and config decide). An empty list is an error,
+    so an empty selection can never silently become a full run.
 
     Raises UnsafeInputError for a bad repo path or node ID. Every other problem is returned
     as a RunResult with status UNKNOWN or TIMED_OUT and a reason.
@@ -96,13 +99,18 @@ def run_tests(
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
     repo = resolve_repo(repo_path)
-    ids = tuple(validate_node_ids(repo, node_ids))
+    if node_ids is not None and isinstance(node_ids, str):
+        raise TypeError("node_ids must be a sequence of node IDs, not a string")
+    if node_ids is not None and len(node_ids) == 0:
+        raise ValueError("node_ids is empty: pass None to run the full suite")
+    full = node_ids is None
+    ids = () if node_ids is None else tuple(validate_node_ids(repo, node_ids))
     base_env = os.environ if env is None else env
 
     try:
         choice = resolve_python(repo, python, base_env)
     except PythonUnavailable as exc:
-        return RunResult(RunStatus.UNKNOWN, reason=str(exc), selected=ids)
+        return RunResult(RunStatus.UNKNOWN, reason=str(exc), selected=ids, full_suite=full)
 
     with tempfile.TemporaryDirectory(prefix="verdictwise-", ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp)
@@ -129,6 +137,7 @@ def run_tests(
                 ),
                 python=choice,
                 selected=ids,
+                full_suite=full,
             )
         pytest_version = probe.stdout.strip()
 
@@ -165,6 +174,7 @@ def run_tests(
             stderr=proc.stderr,
             output_truncated=proc.stdout_truncated or proc.stderr_truncated,
             selected=ids,
+            full_suite=full,
         )
         if proc.timed_out:
             return replace(

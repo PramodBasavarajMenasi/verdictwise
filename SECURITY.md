@@ -50,3 +50,17 @@ verdictwise reads the change with git. Reading a repo must not run that repo's c
 
 Tests set `diff.external`, `core.fsmonitor`, a clean filter and a textconv driver to commands in
 `.git/config`, check that plain git runs them, and check that verdictwise does not.
+
+## Talking to siftwise
+
+- Configured only from the environment: `SIFTWISE_SERVER`, `SIFTWISE_API_TOKEN`, `SIFTWISE_REPO`
+  (else `owner/name` from the `origin` remote; credentials in that URL are never kept).
+- HTTPS only, except plain HTTP to `localhost`, `127.0.0.1` or `::1` (never through a proxy).
+  No user name or password in the URL. Redirects are not followed.
+- The token is sent only in the `Authorization` header. It is never logged, printed, put in an
+  error or in a selection; tests check this with a leak detector.
+- Timeout, a 5 MB response cap, and a strict check of every response field used. Anything
+  unexpected runs the full suite.
+- The Python import graph is built with siftwise's `build_py_graph`, which only parses files
+  with `ast` (it never imports or runs them). verdictwise first refuses a `.py` symlink that
+  points outside the repo, a non-regular `.py` file (a FIFO), or one over 10 MB.
