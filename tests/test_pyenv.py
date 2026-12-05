@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -90,7 +91,45 @@ def test_run_with_no_python_is_unknown(tmp_path: Path) -> None:
 
 def _base_env() -> dict[str, str]:
     """A minimal environment without VIRTUAL_ENV (Windows needs SYSTEMROOT to start Python)."""
-    import os
-
     keep = ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "PATH")
     return {k: v for k, v in os.environ.items() if k in keep}
+
+
+def _plant(dir_: Path, name: str) -> Path:
+    dir_.mkdir(parents=True, exist_ok=True)
+    exe = dir_ / (name + ".exe" if sys.platform == "win32" else name)
+    exe.write_text("planted", encoding="utf-8")
+    exe.chmod(0o755)
+    return exe
+
+
+def test_bare_python_name_found_inside_repo_is_refused(
+    make_repo: MakeRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = resolve_repo(make_repo({"tests/test_a.py": ""}))
+    _plant(repo / "bin", "pyplanted")
+    monkeypatch.setenv("PATH", str(repo / "bin"))
+    with pytest.raises(PythonUnavailable, match="inside the repo"):
+        resolve_python(repo, "pyplanted", NO_ENV)
+
+
+def test_bare_python_name_ignores_current_directory(
+    make_repo: MakeRepo, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = resolve_repo(make_repo({"tests/test_a.py": ""}))
+    cwd = tmp_path / "cwd"
+    _plant(cwd, "pyplanted")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    with pytest.raises(PythonUnavailable, match="not found on PATH"):
+        resolve_python(repo, "pyplanted", NO_ENV)
+
+
+def test_bare_python_name_on_path_outside_repo(
+    make_repo: MakeRepo, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = resolve_repo(make_repo({"tests/test_a.py": ""}))
+    exe = _plant(tmp_path / "tools", "pyplanted")
+    monkeypatch.setenv("PATH", "." + os.pathsep + str(tmp_path / "tools"))
+    choice = resolve_python(repo, "pyplanted", NO_ENV)
+    assert choice.path == exe and choice.source == "option"
