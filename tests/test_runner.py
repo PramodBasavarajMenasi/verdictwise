@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import MakeRepo, pid_alive, wait_dead, write_repo
+from conftest import MakeRepo, wait_dead, write_repo
 
 from verdictwise import Limits, Outcome, RunResult, RunStatus, TestResult, run_tests
 from verdictwise.leakcheck import assert_no_secrets
@@ -196,8 +196,7 @@ def test_stray_background_process_is_killed_after_normal_exit(
     result = run_tests(repo, None, python=PY, timeout_s=120)
     assert result.status is RunStatus.COMPLETED
     pid = int(pid_file.read_text())
-    assert wait_dead(pid)
-    assert not pid_alive(pid)
+    assert wait_dead(pid), "background process still running after the run"
 
 
 def test_no_tests_collected(make_repo: MakeRepo) -> None:
