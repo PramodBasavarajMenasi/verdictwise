@@ -32,6 +32,8 @@ class TestResult:
     message: str = ""
     traceback: str = ""
     duration_s: float = 0.0
+    # The module could not be imported, so pytest never collected its tests; node_id is the file.
+    collection_error: bool = False
 
 
 class JUnitError(Exception):
@@ -44,16 +46,42 @@ def _cap(text: str, limit: int) -> str:
     return text[:limit] + f"\n... [truncated, {len(text) - limit} more characters]"
 
 
-def _node_id(case: Element) -> str:
+def _recorded_node_id(case: Element) -> str:
     for prop in case.iterfind("properties/property"):
         if prop.get("name") == NODEID_PROPERTY and prop.get("value"):
             return prop.get("value", "")
-    # Fallback (e.g. collection errors, which have no test item): rebuild from xunit1 attrs.
+    return ""
+
+
+def _module(file: str) -> str:
+    return file.removesuffix(".py").replace("/", ".").replace("\\", ".")
+
+
+def _collection_error_file(case: Element) -> str:
+    """The file of a module collection error (pytest reports it with an empty classname and
+    the dotted module as name), or "" if ``case`` is not one."""
+    file = case.get("file", "")
+    if (
+        file.endswith(".py")
+        and not case.get("classname")
+        and case.get("name") == _module(file)
+        and case.find("error") is not None
+        and not _recorded_node_id(case)
+    ):
+        return file.replace("\\", "/")
+    return ""
+
+
+def _node_id(case: Element) -> str:
+    recorded = _recorded_node_id(case)
+    if recorded:
+        return recorded
+    # Fallback (no test item, or our plugin wasn't loaded): rebuild from xunit1 attrs.
     classname = case.get("classname", "")
     name = case.get("name", "")
     file = case.get("file", "")
     if file:
-        module = file.removesuffix(".py").replace("/", ".").replace("\\", ".")
+        module = _module(file)
         if classname == module:
             return f"{file}::{name}"
         if classname.startswith(module + "."):
@@ -88,12 +116,14 @@ def _case_result(case: Element, message_chars: int, traceback_chars: int) -> Tes
         duration = float(case.get("time", "0") or 0)
     except ValueError:
         duration = 0.0
+    error_file = _collection_error_file(case)
     return TestResult(
-        node_id=_node_id(case),
+        node_id=error_file or _node_id(case),
         outcome=outcome,
         message=_cap("\n".join(messages), message_chars),
         traceback=_cap("\n\n".join(tracebacks), traceback_chars),
         duration_s=duration,
+        collection_error=bool(error_file),
     )
 
 
@@ -112,6 +142,8 @@ def parse_junit_bytes(
 
     merged: dict[str, TestResult] = {}
     for case in root.iter("testcase"):
+        if not case.get("name"):
+            continue  # pytest writes a nameless <testcase/> when a run is interrupted
         result = _case_result(case, message_chars, traceback_chars)
         prior = merged.get(result.node_id)
         if prior is None:
@@ -127,6 +159,7 @@ def parse_junit_bytes(
                 "\n\n".join(t for t in (prior.traceback, result.traceback) if t), traceback_chars
             ),
             duration_s=prior.duration_s + result.duration_s,
+            collection_error=prior.collection_error or result.collection_error,
         )
     return list(merged.values())
 

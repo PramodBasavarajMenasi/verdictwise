@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -26,8 +27,9 @@ def pytest_collection_modifyitems(items):
 
 _PROBE = "import sys, pytest; sys.stdout.write(pytest.__version__)"
 
-# pytest exit codes: 0 ok, 1 tests failed, 2 interrupted (incl. collection errors),
-# 3 internal error, 4 usage error, 5 no tests collected.
+# pytest exit codes: 0 ok, 1 tests failed (with --continue-on-collection-errors this includes
+# files that failed to import), 2 interrupted, 3 internal error, 4 usage error, 5 no tests.
+_EXIT_INTERRUPTED = 2
 _EXIT_INTERNAL_ERROR = 3
 _EXIT_USAGE_ERROR = 4
 _EXIT_NO_TESTS = 5
@@ -62,6 +64,12 @@ class RunResult:
     output_truncated: bool = False
     selected: tuple[str, ...] = field(default=())  # the node IDs run; () for the full suite
     full_suite: bool = False  # pytest ran with no node IDs (its own config decides)
+    duration_s: float = 0.0  # wall time of the pytest process (not the import check)
+
+    @property
+    def collection_errors(self) -> tuple[str, ...]:
+        """Files that could not be imported; such a run is never a clean pass."""
+        return tuple(t.node_id for t in self.tests if t.collection_error)
 
     def count(self, outcome: Outcome) -> int:
         return sum(1 for t in self.tests if t.outcome is outcome)
@@ -88,6 +96,7 @@ def run_tests(
     python: str | None = None,
     env: Mapping[str, str] | None = None,
     limits: Limits = Limits(),
+    check_pytest: bool = True,
 ) -> RunResult:
     """Run ``node_ids`` with pytest in the repo's environment; ``None`` runs the full suite
     (pytest with no node IDs: its own testpaths and config decide). An empty list is an error,
@@ -95,6 +104,9 @@ def run_tests(
 
     Raises UnsafeInputError for a bad repo path or node ID. Every other problem is returned
     as a RunResult with status UNKNOWN or TIMED_OUT and a reason.
+
+    ``check_pytest=False`` skips the check that pytest imports (``pytest_version`` is then "");
+    re-runs use it because the first run with the same Python already did the check.
     """
     if timeout_s <= 0:
         raise ValueError("timeout_s must be positive")
@@ -120,26 +132,28 @@ def run_tests(
         (plugin_dir / f"{PLUGIN_MODULE}.py").write_text(_PLUGIN_SOURCE, encoding="utf-8")
         child_env = _child_env(base_env, plugin_dir)
 
-        probe = run_bounded(
-            [str(choice.path), "-c", _PROBE],
-            cwd=repo,
-            timeout_s=limits.probe_timeout_s,
-            output_cap=64 * 1024,
-            env=child_env,
-        )
-        if probe.timed_out or probe.exit_code != 0:
-            detail = "timed out" if probe.timed_out else _last_line(probe.stderr) or "no output"
-            return RunResult(
-                RunStatus.UNKNOWN,
-                reason=(
-                    f"pytest cannot be imported by {choice.path} ({choice.why}): {detail}; "
-                    "install pytest in that environment or pass --python"
-                ),
-                python=choice,
-                selected=ids,
-                full_suite=full,
+        pytest_version = ""
+        if check_pytest:
+            probe = run_bounded(
+                [str(choice.path), "-c", _PROBE],
+                cwd=repo,
+                timeout_s=limits.probe_timeout_s,
+                output_cap=64 * 1024,
+                env=child_env,
             )
-        pytest_version = probe.stdout.strip()
+            if probe.timed_out or probe.exit_code != 0:
+                detail = "timed out" if probe.timed_out else _last_line(probe.stderr) or "no output"
+                return RunResult(
+                    RunStatus.UNKNOWN,
+                    reason=(
+                        f"pytest cannot be imported by {choice.path} ({choice.why}): {detail}; "
+                        "install pytest in that environment or pass --python"
+                    ),
+                    python=choice,
+                    selected=ids,
+                    full_suite=full,
+                )
+            pytest_version = probe.stdout.strip()
 
         xml_path = tmp_dir / "junit.xml"
         argv = [
@@ -154,10 +168,13 @@ def run_tests(
             f"--junitxml={xml_path}",
             "-o",
             "junit_family=xunit1",
+            # One file that fails to import must not hide the other files' results.
+            "--continue-on-collection-errors",
             "-q",
             "--",
             *ids,
         ]
+        started = time.monotonic()
         proc = run_bounded(
             argv,
             cwd=repo,
@@ -175,6 +192,7 @@ def run_tests(
             output_truncated=proc.stdout_truncated or proc.stderr_truncated,
             selected=ids,
             full_suite=full,
+            duration_s=time.monotonic() - started,
         )
         if proc.timed_out:
             return replace(
@@ -192,6 +210,15 @@ def run_tests(
                 base,
                 status=RunStatus.UNKNOWN,
                 reason=f"pytest stopped with an {kind} (exit {proc.exit_code}): {detail}",
+            )
+        if proc.exit_code == _EXIT_INTERRUPTED:
+            # pytest.exit(), KeyboardInterrupt and the like: the results are partial, so the
+            # tests that never ran must not look like a pass.
+            detail = _last_line(proc.stdout) or _last_line(proc.stderr) or "no output"
+            return replace(
+                base,
+                status=RunStatus.UNKNOWN,
+                reason=f"pytest was interrupted (exit 2), results are partial: {detail}",
             )
         if proc.exit_code == _EXIT_NO_TESTS:
             return replace(base, status=RunStatus.NO_TESTS, reason="pytest collected no tests")
