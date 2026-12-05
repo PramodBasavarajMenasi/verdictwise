@@ -61,6 +61,21 @@ Tests set `diff.external`, `core.fsmonitor`, a clean filter and a textconv drive
   error or in a selection; tests check this with a leak detector.
 - Timeout, a 5 MB response cap, and a strict check of every response field used. Anything
   unexpected runs the full suite.
+- Two endpoints are used: `POST /select` (which tests to run) and `POST /triage` (whether a
+  consistent failure already fails on main). `/triage` receives each consistent failure's test
+  name, file and failure message; messages are cleaned first (escape codes and control
+  characters removed, secrets redacted, absolute paths removed) and capped at 2000 characters.
 - The Python import graph is built with siftwise's `build_py_graph`, which only parses files
   with `ast` (it never imports or runs them). verdictwise first refuses a `.py` symlink that
   points outside the repo, a non-regular `.py` file (a FIFO), or one over 10 MB.
+
+## What goes into a verdict
+
+The verdict is read straight into a coding agent's context, so every string in it is treated as
+untrusted text: ANSI escape codes, control characters and Unicode bidi overrides are removed;
+the value of every environment variable whose name contains TOKEN, KEY, SECRET, PASSWORD or
+CREDENTIAL (8+ characters), and key-like strings, become `[redacted]`; paths inside the repo
+become repo-relative, and every other path (absolute, or climbing out of the repo with `..`)
+becomes `<abs>/<file name>`, so no folder name from your machine is shown; each string is
+capped, and the whole JSON is capped (8 KB by default). A secret printed only in part is not
+recognised.

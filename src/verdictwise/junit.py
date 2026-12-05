@@ -34,6 +34,8 @@ class TestResult:
     duration_s: float = 0.0
     # The module could not be imported, so pytest never collected its tests; node_id is the file.
     collection_error: bool = False
+    # siftwise's name for the test: JUnit ``classname::name``, whitespace collapsed.
+    junit_id: str = ""
 
 
 class JUnitError(Exception):
@@ -51,6 +53,11 @@ def _recorded_node_id(case: Element) -> str:
         if prop.get("name") == NODEID_PROPERTY and prop.get("value"):
             return prop.get("value", "")
     return ""
+
+
+def make_junit_id(classname: str, name: str) -> str:
+    """siftwise's test identity (``siftwise.core.junit.make_test_id``)."""
+    return f"{' '.join(classname.split())}::{' '.join(name.split())}"
 
 
 def _module(file: str) -> str:
@@ -124,6 +131,7 @@ def _case_result(case: Element, message_chars: int, traceback_chars: int) -> Tes
         traceback=_cap("\n\n".join(tracebacks), traceback_chars),
         duration_s=duration,
         collection_error=bool(error_file),
+        junit_id=make_junit_id(case.get("classname", ""), case.get("name", "")),
     )
 
 
@@ -160,6 +168,7 @@ def parse_junit_bytes(
             ),
             duration_s=prior.duration_s + result.duration_s,
             collection_error=prior.collection_error or result.collection_error,
+            junit_id=prior.junit_id,
         )
     return list(merged.values())
 

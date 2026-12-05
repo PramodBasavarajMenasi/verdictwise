@@ -78,9 +78,76 @@ def full(reason: str) -> dict[str, Any]:
     return selective([], mode="full", reason=reason)
 
 
+def triage_result(
+    test_id: str,
+    verdict: str = "pre_existing",
+    *,
+    confidence: str = "high",
+    links: int = 0,
+    message_matches: bool | None = True,
+    since_sha: str = "abc1234" + "0" * 33,
+    main_runs_failing: int = 3,
+    reasons: list[str] | None = None,
+) -> dict[str, Any]:
+    """One siftwise 0.4 /triage result (TriageResultOut), with the evidence verdictwise reads."""
+    pre = None
+    if verdict == "pre_existing":
+        pre = {
+            "variant": None,
+            "since_sha": since_sha,
+            "since_run": {"run_id": 7, "commit_sha": since_sha, "branch": "main",
+                          "variant": None, "occurred_at": "2026-12-01T00:00:00Z",
+                          "ci_run_id": None},
+            "main_runs_failing": main_runs_failing,
+            "last_main_pass_sha": None,
+            "message_matches": message_matches,
+        }  # fmt: skip
+    return {
+        "test_id": test_id,
+        "verdict": verdict,
+        "confidence": confidence,
+        "reasons": reasons if reasons is not None else [f"siftwise says {verdict}"],
+        "known_flaky": None,
+        "evidence": {
+            "links": [
+                {"signal": "path", "changed": "src/app.py", "reason": "import", "strength": "high"}
+            ]
+            * links,
+            "pre_existing": pre,
+            "other_variants": [],
+            "flaky": [],
+            "history": {
+                "seen_before": True,
+                "failures_in_window": 3,
+                "last_failed_at": None,
+                "last_main_pass": None,
+                "flaky_counts": {},
+            },
+        },
+    }
+
+
+def triage(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """A siftwise 0.4 /triage response (TriageResponse)."""
+    counts = dict.fromkeys(("new_regression", "pre_existing", "flaky", "unknown"), 0)
+    for r in results:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    return {
+        "repo": "acme/shop",
+        "commit_sha": None,
+        "variant": None,
+        "as_of": "2026-12-05T00:00:00Z",
+        "run_id": None,
+        "window_days": 30,
+        "counts": counts,
+        "results": results,
+    }
+
+
 class FakeSiftwise:
     def __init__(self) -> None:
         self.reply = Reply()
+        self.replies: dict[str, Reply] = {}  # by request path; else ``reply``
         self.seen: list[Seen] = []
         fake = self
 
@@ -93,7 +160,7 @@ class FakeSiftwise:
                 except ValueError:
                     body = raw
                 fake.seen.append(Seen(self.path, dict(self.headers.items()), body))
-                reply = fake.reply
+                reply = fake.replies.get(self.path, fake.reply)
                 if reply.delay_s:
                     time.sleep(reply.delay_s)
                 self.send_response(reply.status)
@@ -116,6 +183,11 @@ class FakeSiftwise:
                headers: dict[str, str] | None = None, delay_s: float = 0.0) -> None:  # fmt: skip
         body = raw if raw is not None else json.dumps(data).encode()
         self.reply = Reply(status, body, headers or {}, delay_s)
+
+    def answer_path(self, path: str, data: Any = None, *, status: int = 200,
+                    raw: bytes | None = None) -> None:  # fmt: skip
+        body = raw if raw is not None else json.dumps(data).encode()
+        self.replies[path] = Reply(status, body)
 
 
 @contextmanager
