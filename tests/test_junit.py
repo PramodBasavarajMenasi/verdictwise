@@ -122,3 +122,24 @@ def test_nameless_testcase_from_an_interrupted_run_is_ignored() -> None:
       <testcase time="0.000" />
     </testsuite></testsuites>"""
     assert [r.node_id for r in parse_junit_bytes(xml)] == ["tests/test_x.py::test_a"]
+
+
+def test_junit_id_is_siftwises_test_name() -> None:
+    # siftwise names a test classname::name with whitespace collapsed (core/junit.py).
+    xml = b"""<testsuites><testsuite>
+      <testcase classname="tests.test_a" name="test_x" file="tests/test_a.py">
+        <properties>
+          <property name="verdictwise.nodeid" value="tests/test_a.py::test_x"/>
+        </properties>
+      </testcase>
+      <testcase classname="tests.test_a.TestC" name="test_y[a  b]" file="tests/test_a.py"/>
+      <testcase classname="" name="tests.test_broken" file="tests/test_broken.py">
+        <error message="collection failure">boom</error>
+      </testcase>
+    </testsuite></testsuites>"""
+    ids = [(r.node_id, r.junit_id) for r in parse_junit_bytes(xml)]
+    assert ids == [
+        ("tests/test_a.py::test_x", "tests.test_a::test_x"),
+        ("tests/test_a.py::TestC::test_y[a  b]", "tests.test_a.TestC::test_y[a b]"),
+        ("tests/test_broken.py", "::tests.test_broken"),
+    ]

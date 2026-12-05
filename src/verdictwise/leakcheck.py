@@ -1,4 +1,4 @@
-"""Detect key-like strings, so tests can prove that secrets never reach output or verdicts."""
+"""Detect key-like strings: tests prove secrets never reach output, and verdicts redact them."""
 
 from __future__ import annotations
 
@@ -29,3 +29,10 @@ def assert_no_secrets(text: str, known_values: Iterable[str] = ()) -> None:
     found = find_secrets(text, known_values)
     if found:
         raise AssertionError(f"key-like string(s) in output: {', '.join(sorted(set(found)))}")
+
+
+def redact(text: str, replacement: str = "[redacted]") -> str:
+    """Replace every key-like string the patterns above recognise."""
+    for _, pattern in _PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text

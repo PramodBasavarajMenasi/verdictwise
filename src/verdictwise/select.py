@@ -19,16 +19,9 @@ Selection. Redirects are not followed, the response is size-capped, and its JSON
 from __future__ import annotations
 
 import fnmatch
-import http.client
-import ipaddress
-import json
 import os
 import posixpath
-import ssl
 import stat
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,9 +29,19 @@ from typing import Any, Literal, NoReturn
 
 from siftwise.cli import pygraph, repoconfig
 
-from verdictwise import __version__
-from verdictwise.changes import ChangeSet, ChangeStatus, FileStatus, origin_repo_name
+from verdictwise.changes import ChangeSet, ChangeStatus, FileStatus
 from verdictwise.safety import UnsafeInputError, is_inside, resolve_repo, validate_node_id
+from verdictwise.siftwise_client import (
+    DEFAULT_TIMEOUT_S,
+    ENV_REPO,
+    ENV_SERVER,
+    ENV_TOKEN,
+    MAX_RESPONSE_BYTES,
+    SiftwiseUnavailable,
+    check_server_url,
+    load_config,
+    post_json,
+)
 
 # A change to any of these can change what any test does: run the full suite.
 # Matched by file name, in any directory.
@@ -60,15 +63,22 @@ CONFIG_FILES = frozenset(
 )
 CONFIG_FILE_GLOBS = ("requirements*.txt",)
 
-ENV_SERVER = "SIFTWISE_SERVER"
-ENV_TOKEN = "SIFTWISE_API_TOKEN"  # noqa: S105 - the variable's name, not a secret
-ENV_REPO = "SIFTWISE_REPO"
+__all__ = [
+    "CONFIG_FILES",
+    "DEFAULT_TIMEOUT_S",
+    "ENV_REPO",
+    "ENV_SERVER",
+    "ENV_TOKEN",
+    "MAX_RESPONSE_BYTES",
+    "Selection",
+    "SiftwiseInfo",
+    "change_fields",
+    "check_server_url",
+    "select_tests",
+]
 
-DEFAULT_TIMEOUT_S = 30.0
-MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_PY_FILE_BYTES = 10 * 1024 * 1024  # a larger .py file: no import graph, full suite
 MAX_CONFIG_BYTES = 1024 * 1024
-_LOOPBACK_NAMES = frozenset({"localhost"})
 
 
 @dataclass(frozen=True)
@@ -99,13 +109,6 @@ class Selection:
         return list(dict.fromkeys([*self.node_ids, *self.also_added]))
 
 
-@dataclass(frozen=True)
-class _Config:
-    server: str
-    repo: str
-    token: str = field(repr=False)
-
-
 class _Full(Exception):
     """Fall back to the full suite with this reason."""
 
@@ -123,58 +126,6 @@ def is_test_file(path: str) -> bool:
     """pytest's default ``python_files``: ``test_*.py`` or ``*_test.py``."""
     name = posixpath.basename(path)
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
-
-
-# ---- configuration ------------------------------------------------------------------------
-
-
-def _is_loopback(host: str) -> bool:
-    if host.lower() in _LOOPBACK_NAMES:
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def check_server_url(url: str) -> str:
-    """The base URL, or raise ValueError (the message never contains the URL)."""
-    try:
-        parts = urllib.parse.urlsplit(url.strip())
-        host = parts.hostname or ""
-        _ = parts.port  # raises for a bad port
-    except ValueError as exc:
-        raise ValueError(f"{ENV_SERVER} is not a valid URL") from exc
-    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        raise ValueError(f"{ENV_SERVER} must not contain a user name or password")
-    if parts.query or parts.fragment:
-        raise ValueError(f"{ENV_SERVER} must not have a query or fragment")
-    if not host:
-        raise ValueError(f"{ENV_SERVER} has no host")
-    if parts.scheme == "https" or (parts.scheme == "http" and _is_loopback(host)):
-        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
-    raise ValueError(f"{ENV_SERVER} must use https (plain http only to localhost)")
-
-
-def _config(repo: Path, environ: Mapping[str, str], git_timeout_s: float) -> _Config:
-    server = environ.get(ENV_SERVER, "").strip()
-    if not server:
-        _full(f"siftwise not configured ({ENV_SERVER} not set)")
-    try:
-        base_url = check_server_url(server)
-    except ValueError as exc:
-        _full(f"siftwise not configured ({exc})")
-    token = environ.get(ENV_TOKEN, "").strip()
-    if not token:
-        _full(f"siftwise not configured ({ENV_TOKEN} not set)")
-    if any(ch in token for ch in "\r\n\x00"):
-        _full(f"siftwise not configured ({ENV_TOKEN} contains a line break)")
-    name = environ.get(ENV_REPO, "").strip()
-    if not name:
-        name = origin_repo_name(repo, env=environ, timeout_s=git_timeout_s) or ""
-    if not name:
-        _full(f"siftwise not configured (repo name unknown; set {ENV_REPO})")
-    return _Config(server=base_url, repo=name, token=token)
 
 
 # ---- what the request carries -------------------------------------------------------------
@@ -256,11 +207,12 @@ def _affected_files(
     }
 
 
-def _request_body(
+def _change_fields(
     name: str, repo: Path, changes: ChangeSet, config: repoconfig.RepoConfig
 ) -> dict[str, Any]:
-    """The /select body, shaped as siftwise's CLI shapes a working-tree change: renames give
-    both paths in ``changed_files`` and the old one in ``deleted_files``."""
+    """The change, shaped as siftwise's CLI shapes a working-tree change (the fields /select
+    and /triage share): renames give both paths in ``changed_files`` and the old one in
+    ``deleted_files``."""
     changed: list[str] = []
     deleted: list[str] = []
     for f in changes.files:
@@ -281,68 +233,16 @@ def _request_body(
         "affected_files": affected,
         "depends": [{"tests": r.tests, "on": list(r.on)} for r in config.depends],
         "generated": list(config.generated),
-        "always_run": list(config.always_run),
-        "order": "default",
     }
 
 
-# ---- HTTP ---------------------------------------------------------------------------------
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None  # urllib then raises HTTPError with the 3xx status
-
-
-def _post(config: _Config, body: dict[str, Any], timeout_s: float, max_bytes: int) -> object:
-    url = f"{config.server}/select"
-    host = urllib.parse.urlsplit(url).hostname or ""
-    handlers: list[urllib.request.BaseHandler] = [
-        _NoRedirect(),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-    ]
-    if _is_loopback(host):
-        handlers.append(urllib.request.ProxyHandler({}))  # never send loopback via a proxy
-    opener = urllib.request.build_opener(*handlers)
-    request = urllib.request.Request(  # noqa: S310 - scheme checked in check_server_url
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": f"verdictwise/{__version__}",
-            "Authorization": f"Bearer {config.token}",
-        },
-    )
+def change_fields(name: str, repo: Path, changes: ChangeSet) -> dict[str, Any]:
+    """The change fields of a siftwise request (``.siftwise.toml`` and the import graph
+    included). Raises SiftwiseUnavailable when they can't be built."""
     try:
-        with opener.open(request, timeout=timeout_s) as response:
-            raw = response.read(max_bytes + 1)
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        exc.close()
-        if 300 <= code < 400:
-            _full(f"siftwise answered with a redirect (HTTP {code}); redirects are not followed")
-        if code == 404:
-            _full(f"no history for this repo (siftwise doesn't know {config.repo!r})")
-        if code in (401, 403):
-            _full(f"siftwise refused the token (HTTP {code})")
-        _full(f"siftwise error (HTTP {code})")
-    except urllib.error.URLError as exc:
-        reason = exc.reason
-        if isinstance(reason, TimeoutError):
-            _full("siftwise unreachable: timeout")
-        _full(f"siftwise unreachable: {type(reason).__name__}")
-    except TimeoutError:
-        _full("siftwise unreachable: timeout")
-    except (OSError, http.client.HTTPException, ValueError) as exc:
-        _full(f"siftwise unreachable: {type(exc).__name__}")
-    if len(raw) > max_bytes:
-        _full(f"siftwise's response is over {max_bytes} bytes")
-    try:
-        return json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
-        _full("siftwise sent a response that is not JSON")
+        return _change_fields(name, repo, changes, _load_repo_config(repo, changes))
+    except _Full as exc:
+        raise SiftwiseUnavailable(str(exc)) from exc
 
 
 # ---- response checks ----------------------------------------------------------------------
@@ -466,7 +366,7 @@ def select_tests(
     environ = os.environ if env is None else env
     try:
         return _select(repo, changes, environ, timeout_s, max_response_bytes)
-    except _Full as exc:
+    except (_Full, SiftwiseUnavailable) as exc:
         return Selection("full", str(exc))
 
 
@@ -491,10 +391,14 @@ def _select(
     if not changes.files:
         return Selection("selected", "no changes against the base")
 
-    config = _config(repo, environ, timeout_s)
+    config = load_config(repo, environ, timeout_s)
     repo_config = _load_repo_config(repo, changes)
-    body = _request_body(config.repo, repo, changes, repo_config)
-    response = parse_response(_post(config, body, timeout_s, max_bytes))
+    body = {
+        **_change_fields(config.repo, repo, changes, repo_config),
+        "always_run": list(repo_config.always_run),
+        "order": "default",
+    }
+    response = parse_response(post_json(config, "/select", body, timeout_s, max_bytes))
     info = response.info
 
     if info.mode == "full":
