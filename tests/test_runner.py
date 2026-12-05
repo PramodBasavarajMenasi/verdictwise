@@ -4,9 +4,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import MakeRepo, pid_alive, wait_dead
+from conftest import MakeRepo, pid_alive, wait_dead, write_repo
 
-from verdictwise import Limits, Outcome, RunStatus, run_tests
+from verdictwise import Limits, Outcome, RunResult, RunStatus, TestResult, run_tests
 from verdictwise.leakcheck import assert_no_secrets
 
 PY = sys.executable  # the dev environment has pytest
@@ -41,10 +41,11 @@ SAMPLE = {
 
 def test_full_suite_when_selection_is_empty(make_repo: MakeRepo) -> None:
     repo = make_repo(SAMPLE)
-    result = run_tests(repo, [], python=PY, timeout_s=120)
+    result = run_tests(repo, None, python=PY, timeout_s=120)
 
     assert result.status is RunStatus.COMPLETED, result.reason
     assert result.selected == ()
+    assert result.full_suite
     assert result.python is not None and result.python.source == "option"
     assert result.pytest_version
     outcomes = {t.node_id: t.outcome for t in result.tests}
@@ -72,30 +73,38 @@ def test_passing_run(make_repo: MakeRepo) -> None:
     ]
 
 
-def test_failing_test_has_message_and_traceback(make_repo: MakeRepo) -> None:
-    repo = make_repo(SAMPLE)
-    result = run_tests(repo, ["tests/test_sample.py::test_fail"], python=PY, timeout_s=120)
-    assert result.status is RunStatus.COMPLETED
-    assert result.exit_code == 1
-    (failed,) = result.tests
+@pytest.fixture(scope="module")
+def outcome_run(tmp_path_factory: pytest.TempPathFactory) -> RunResult:
+    """One run of the failing, error and skipped sample tests, shared by the checks below."""
+    repo = write_repo(tmp_path_factory.mktemp("outcomes") / "repo", SAMPLE)
+    ids = [f"tests/test_sample.py::{name}" for name in ("test_fail", "test_error", "test_skip")]
+    return run_tests(repo, ids, python=PY, timeout_s=120)
+
+
+def _one(result: RunResult, name: str) -> TestResult:
+    (found,) = [t for t in result.tests if t.node_id == f"tests/test_sample.py::{name}"]
+    return found
+
+
+def test_failing_test_has_message_and_traceback(outcome_run: RunResult) -> None:
+    assert outcome_run.status is RunStatus.COMPLETED
+    assert outcome_run.exit_code == 1
+    assert len(outcome_run.tests) == 3
+    failed = _one(outcome_run, "test_fail")
     assert failed.outcome is Outcome.FAILED
     assert "math is broken" in failed.message
     assert "test_sample.py" in failed.traceback
     assert "assert" in failed.traceback
 
 
-def test_error_in_fixture(make_repo: MakeRepo) -> None:
-    repo = make_repo(SAMPLE)
-    result = run_tests(repo, ["tests/test_sample.py::test_error"], python=PY, timeout_s=120)
-    (err,) = result.tests
+def test_error_in_fixture(outcome_run: RunResult) -> None:
+    err = _one(outcome_run, "test_error")
     assert err.outcome is Outcome.ERROR
     assert "fixture exploded" in err.traceback
 
 
-def test_skipped_has_reason(make_repo: MakeRepo) -> None:
-    repo = make_repo(SAMPLE)
-    result = run_tests(repo, ["tests/test_sample.py::test_skip"], python=PY, timeout_s=120)
-    (skipped,) = result.tests
+def test_skipped_has_reason(outcome_run: RunResult) -> None:
+    skipped = _one(outcome_run, "test_skip")
     assert skipped.outcome is Outcome.SKIPPED
     assert "not today" in skipped.message
 
@@ -148,12 +157,19 @@ def test_timeout_kills_the_whole_tree(make_repo: MakeRepo, tmp_path: Path) -> No
             """,
         }
     )
-    result = run_tests(repo, ["tests/test_slow.py::test_hangs"], python=PY, timeout_s=8)
-
-    assert result.status is RunStatus.TIMED_OUT
-    assert "8s" in result.reason and "killed" in result.reason
-    assert result.exit_code is None
-    assert result.tests == ()
+    # The kill must land after the test has started its grandchild. On a loaded machine pytest
+    # can take longer than the first limit just to start: then nothing was spawned yet, so the
+    # run proves nothing and is repeated with a longer limit (never a weaker assertion).
+    for limit in (4, 8, 16, 32):
+        result = run_tests(repo, ["tests/test_slow.py::test_hangs"], python=PY, timeout_s=limit)
+        assert result.status is RunStatus.TIMED_OUT
+        assert f"{limit}s" in result.reason and "killed" in result.reason
+        assert result.exit_code is None
+        assert result.tests == ()
+        if pid_file.exists() and len(pid_file.read_text().split()) == 2:
+            break
+    else:
+        pytest.fail("pytest never reached the test within 32 s")
     pytest_pid, grandchild_pid = map(int, pid_file.read_text().split())
     assert wait_dead(pytest_pid), "pytest process still running after timeout"
     assert wait_dead(grandchild_pid), "grandchild process still running after timeout"
@@ -177,7 +193,7 @@ def test_stray_background_process_is_killed_after_normal_exit(
             """,
         }
     )
-    result = run_tests(repo, [], python=PY, timeout_s=120)
+    result = run_tests(repo, None, python=PY, timeout_s=120)
     assert result.status is RunStatus.COMPLETED
     pid = int(pid_file.read_text())
     assert wait_dead(pid)
@@ -186,14 +202,14 @@ def test_stray_background_process_is_killed_after_normal_exit(
 
 def test_no_tests_collected(make_repo: MakeRepo) -> None:
     repo = make_repo({"src/app.py": "X = 1\n"})
-    result = run_tests(repo, [], python=PY, timeout_s=120)
+    result = run_tests(repo, None, python=PY, timeout_s=120)
     assert result.status is RunStatus.NO_TESTS
     assert result.exit_code == 5
 
 
 def test_usage_error_is_unknown_not_a_failure(make_repo: MakeRepo) -> None:
     repo = make_repo({"conftest.py": "import module_that_does_not_exist\n", "test_a.py": ""})
-    result = run_tests(repo, [], python=PY, timeout_s=120)
+    result = run_tests(repo, None, python=PY, timeout_s=120)
     assert result.status is RunStatus.UNKNOWN
     assert "exit 4" in result.reason
 
@@ -212,7 +228,7 @@ def test_output_is_capped(make_repo: MakeRepo) -> None:
         }
     )
     cap = 64 * 1024
-    result = run_tests(repo, [], python=PY, timeout_s=120, limits=Limits(output_bytes=cap))
+    result = run_tests(repo, None, python=PY, timeout_s=120, limits=Limits(output_bytes=cap))
     assert result.status is RunStatus.COMPLETED
     assert result.output_truncated
     assert len(result.stdout.encode()) <= cap
@@ -222,7 +238,7 @@ def test_output_is_capped(make_repo: MakeRepo) -> None:
 def test_long_failure_message_is_capped(make_repo: MakeRepo) -> None:
     repo = make_repo({"tests/test_big.py": "def test_big():\n    assert False, 'z' * 100_000\n"})
     result = run_tests(
-        repo, [], python=PY, timeout_s=120, limits=Limits(message_chars=500, traceback_chars=1000)
+        repo, None, python=PY, timeout_s=120, limits=Limits(message_chars=500, traceback_chars=1000)
     )
     (failed,) = result.tests
     assert len(failed.message) < 600
@@ -248,6 +264,40 @@ def test_temp_dir_is_removed_after_timeout(
     temp_root.mkdir()
     monkeypatch.setattr("tempfile.tempdir", str(temp_root))
     repo = make_repo({"tests/test_s.py": "import time\ndef test_s():\n    time.sleep(600)\n"})
-    result = run_tests(repo, [], python=PY, timeout_s=5)
+    result = run_tests(repo, None, python=PY, timeout_s=2)
     assert result.status is RunStatus.TIMED_OUT
     assert list(temp_root.iterdir()) == []
+
+
+def test_empty_node_id_list_is_an_error(make_repo: MakeRepo) -> None:
+    repo = make_repo(SAMPLE)
+    with pytest.raises(ValueError, match="pass None"):
+        run_tests(repo, [], python=PY, timeout_s=60)
+
+
+def test_string_instead_of_list_is_an_error(make_repo: MakeRepo) -> None:
+    repo = make_repo(SAMPLE)
+    with pytest.raises(TypeError):
+        run_tests(repo, "tests/test_sample.py", python=PY, timeout_s=60)
+
+
+def test_full_suite_uses_pytest_config(make_repo: MakeRepo) -> None:
+    """None runs pytest with no node IDs, so the project's testpaths decide what runs."""
+    repo = make_repo(
+        {
+            "pytest.ini": "[pytest]\ntestpaths = checks\n",
+            "checks/test_in_testpaths.py": "def test_a():\n    pass\n",
+            "other/test_outside.py": "def test_b():\n    pass\n",
+        }
+    )
+    result = run_tests(repo, None, python=PY, timeout_s=120)
+    assert result.status is RunStatus.COMPLETED, result.reason
+    assert result.full_suite
+    assert [t.node_id for t in result.tests] == ["checks/test_in_testpaths.py::test_a"]
+
+
+def test_selected_run_is_not_full_suite(make_repo: MakeRepo) -> None:
+    repo = make_repo(SAMPLE)
+    result = run_tests(repo, ["tests/test_sample.py::test_pass"], python=PY, timeout_s=120)
+    assert not result.full_suite
+    assert result.selected == ("tests/test_sample.py::test_pass",)

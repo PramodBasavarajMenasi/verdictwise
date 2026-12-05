@@ -342,13 +342,22 @@ def test_total_time_budget(feature_repo: GitRepo) -> None:
 def test_too_many_untracked_files(feature_repo: GitRepo) -> None:
     junk = feature_repo.path / "venvish"
     junk.mkdir()
-    for i in range(2001):
+    for i in range(6):
         (junk / f"f{i}.py").write_bytes(b"")
-    result = changes(feature_repo)
+    result = changes(feature_repo, max_untracked=5)
     assert result.status is ChangeStatus.UNKNOWN
-    assert result.reason == (
-        "too many untracked files (2001); add them to .gitignore (e.g. a venv)"
-    )
+    assert result.reason == ("too many untracked files (6); add them to .gitignore (e.g. a venv)")
+    assert changes(feature_repo, max_untracked=6).status is ChangeStatus.OK  # the limit is ">"
+
+
+def test_untracked_file_limit_default() -> None:
+    import inspect
+
+    from verdictwise.changes import MAX_UNTRACKED_FILES
+
+    assert MAX_UNTRACKED_FILES == 2000
+    default = inspect.signature(get_changes).parameters["max_untracked"].default
+    assert default == MAX_UNTRACKED_FILES
 
 
 # ---- subdirectory repo_path -------------------------------------------------------------

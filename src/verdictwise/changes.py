@@ -371,6 +371,61 @@ def _read_untracked(repo: Path, rel: str, notes: list[str]) -> ChangedFile | Non
     return ChangedFile(rel, FileStatus.UNTRACKED, changed_lines=lines)
 
 
+def _open_git(
+    repo: Path,
+    environ: Mapping[str, str],
+    call_timeout_s: float,
+    total_timeout_s: float,
+    output_cap: int,
+) -> _Git:
+    """A hardened git runner for ``repo`` (git found safely on PATH, version checked)."""
+    deadline = time.monotonic() + total_timeout_s
+    try:
+        git_path = find_executable("git", repo, environ.get("PATH", ""))
+    except UnsafeInputError as exc:
+        raise _Unknown(str(exc)) from exc
+    if git_path is None:
+        raise _Unknown("git is not installed (not found on PATH)")
+    git = _Git(git_path, repo, environ, call_timeout_s, deadline, output_cap)
+    _check_version(git)
+    return git
+
+
+# siftwise's own rule (siftwise/cli/main.py ``_REMOTE_REPO``), so both name the repo the same.
+_REMOTE_REPO = re.compile(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/*$")
+_REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}")
+
+
+def origin_repo_name(
+    repo_path: str | os.PathLike[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 30.0,
+) -> str | None:
+    """``owner/name`` from the ``origin`` remote's URL, or None.
+
+    Read-only (``git config --get remote.origin.url``). The URL can hold credentials
+    (``https://user:token@host/...``): only ``owner/name`` leaves this function, and the URL
+    is never stored, logged or put in an error.
+    """
+    repo = resolve_repo(repo_path)
+    environ = os.environ if env is None else env
+    try:
+        git = _open_git(repo, environ, timeout_s, timeout_s, 64 * 1024)
+        code, out, _ = git.run("config", "--get", "remote.origin.url", ok_codes=(0, 1))
+    except _Unknown:
+        return None
+    if code != 0:
+        return None
+    match = _REMOTE_REPO.search(out.decode("utf-8", errors="replace").strip())
+    del out
+    if not match:
+        return None
+    name = match.group(1)
+    # Only a plain owner/name: never anything that could carry part of a credential.
+    return name if _REPO_NAME.fullmatch(name) and "@" not in name else None
+
+
 def get_changes(
     repo_path: str | os.PathLike[str],
     base: str | None = None,
@@ -410,17 +465,8 @@ def _get_changes(
     max_untracked: int,
     environ: Mapping[str, str],
 ) -> ChangeSet:
-    deadline = time.monotonic() + total_timeout_s
-    try:
-        git_path = find_executable("git", repo, environ.get("PATH", ""))
-    except UnsafeInputError as exc:
-        raise _Unknown(str(exc)) from exc
-    if git_path is None:
-        raise _Unknown("git is not installed (not found on PATH)")
-    git = _Git(git_path, repo, environ, call_timeout_s, deadline, output_cap)
+    git = _open_git(repo, environ, call_timeout_s, total_timeout_s, output_cap)
     notes: list[str] = []
-
-    _check_version(git)
     _, out, _ = git.run("rev-parse", "--show-toplevel", "--is-shallow-repository")
     lines = out.split(b"\n")
     if len(lines) < 2:

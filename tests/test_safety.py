@@ -75,11 +75,11 @@ def test_symlink_inside_repo_is_allowed(make_repo: MakeRepo) -> None:
 
 def test_missing_repo_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(UnsafeInputError, match="does not exist"):
-        run_tests(tmp_path / "nope", [], python=PY, timeout_s=60)
+        run_tests(tmp_path / "nope", None, python=PY, timeout_s=60)
 
 
 def test_repo_that_is_a_file_is_rejected(tmp_path: Path) -> None:
     f = tmp_path / "file.txt"
     f.write_text("x", encoding="utf-8")
     with pytest.raises(UnsafeInputError, match="not a directory"):
-        run_tests(f, [], python=PY, timeout_s=60)
+        run_tests(f, None, python=PY, timeout_s=60)

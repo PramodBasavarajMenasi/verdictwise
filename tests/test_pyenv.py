@@ -67,14 +67,14 @@ def test_venv_symlink_escaping_repo_is_ignored(
 
 
 def test_run_with_dotvenv_reports_which_python(repo_with_dotvenv: Path) -> None:
-    result = run_tests(repo_with_dotvenv, [], env=_base_env(), timeout_s=120)
+    result = run_tests(repo_with_dotvenv, None, env=_base_env(), timeout_s=120)
     assert result.status is RunStatus.COMPLETED, result.reason
     assert result.python is not None and result.python.source == ".venv"
     assert [t.outcome for t in result.tests] == [Outcome.PASSED]
 
 
 def test_run_without_pytest_is_unknown_not_regression(repo_with_bare_venv: Path) -> None:
-    result = run_tests(repo_with_bare_venv, [], env=_base_env(), timeout_s=120)
+    result = run_tests(repo_with_bare_venv, None, env=_base_env(), timeout_s=120)
     assert result.status is RunStatus.UNKNOWN
     assert "pytest cannot be imported" in result.reason
     assert "found venv/" in result.reason
@@ -83,7 +83,7 @@ def test_run_without_pytest_is_unknown_not_regression(repo_with_bare_venv: Path)
 
 def test_run_with_no_python_is_unknown(tmp_path: Path) -> None:
     repo = write_repo(tmp_path / "r", {"tests/test_a.py": "def test_a():\n    pass\n"})
-    result = run_tests(repo, [], env=_base_env(), timeout_s=60)
+    result = run_tests(repo, None, env=_base_env(), timeout_s=60)
     assert result.status is RunStatus.UNKNOWN
     assert "pass --python" in result.reason
     assert result.python is None
